@@ -1,0 +1,194 @@
+from datetime import date, datetime
+from decimal import Decimal
+import json
+import logging
+from time import perf_counter
+from typing import Any, Generator
+
+from openai import APIError
+
+from app.database import QuerySessionLocal, query_engine
+from app.services import nl2sql_service, query_router_service, semantic_service
+
+# 日志
+logger = logging.getLogger(__name__)
+
+
+def _json_value(value: Any) -> str:
+    """将金额和日期转为可传输文本，其他不支持的类型抛出异常。"""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError("不支持的查询结果类型")
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    """按照sse的标准格式拼接事件输出  event行 + data行 + 空行"""
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event:{event}\ndata:{payload}\n\n"
+
+
+def _reply_chunks(text: str, size: int = 8) -> Generator[str, None, None]:
+    """把长文本切成小片吐出去"""
+    """假设text长度为20，size为8. i的值依次是0，8，16.切出的片是[0，8]，[8，16]，[16, 20]"""
+    for i in range(0, len(text), size):
+        yield text[i : i + size]
+
+
+# 没有实现普通的对话接口，对于用户的输入直接进行路由判断：text2sql or semantic
+# text2sql 以硬编码检测实现
+def stream_chat(
+    question: str, user_id: int | None = None
+) -> Generator[str, None, None]:
+    """SSE对话  按协议下发一次对话事件"""
+    # 原有空问题检查；发送错误后结束，避免继续调用模型。
+    if not question.strip():
+        yield _sse("error", {"message": "对话内容不能为空"})
+        return
+
+    # status 只更新过程区，让页面先显示当前处理步骤。
+    yield _sse("status", {"message": "正在判断查询的方式..."})
+    try:
+        # 从只读库取得完整商品名，作为精确名称匹配的依据。
+        product_names = query_router_service.load_product_names()
+        # 规则返回查询方式、语义类型和理由，这一步不调用聊天模型。
+        decision = query_router_service.decide_query_route(question, product_names)
+    except ValueError as exc:
+        # 输入或只读连接配置检查未通过，直接展示明确原因并结束。
+        yield _sse("error", {"message": str(exc)})
+        return
+    except Exception:
+        # 其他异常返回统一提示，避免向页面暴露内部异常细节。
+        logger.exception("查询路由失败")
+        yield _sse("error", {"message": "查询路由失败，请检查后端的日志和数据库配置"})
+        return
+    # 英文标识供程序判断，中文名称只用于页面展示。
+    route = decision["route"]
+    # 映射中没有对应值时显示兜底文字，不改变实际的路由结果。
+    route_lable = {"sql": "SQL查询", "semantic": "语义检索"}.get(route, "未知路由")
+    yield _sse(
+        "status",
+        {"message": f"路由选择：【{route_lable}】，原因：{decision['reason']}"},
+    )
+    # 只有语义路由进入此分支；查询结束后返回，防止继续生成 SQL。
+    if decision["route"] == "semantic":
+        try:
+            # product 和 review 决定检索哪一类向量及回查哪张业务表。
+            kind = decision["kind"]
+            # 展示中文类型，传给检索服务的 kind 仍保留英文值。
+            kind_lable = {"product": "商品", "review": "评价"}.get(kind, "数据")
+            # 将本轮检索对象告知页面，便于核对分流是否正确。
+            yield _sse("status", {"message": f"正在进行{kind_lable}的语义检索"})
+            # 将问题向量化、排序候选，并按候选顺序回查原始记录。
+            rows = semantic_service.search_records(
+                question, kind
+            )  # 检索与回查一步完成。
+            # 统一结果结构，让两条查询路径复用同一个表格组件。
+            result_payload = {
+                "sql": "",  # 语义检索没有生成sql，前端可以隐藏sql的语句显示区域
+                # 用首行字典的键确定列顺序；没有数据时返回空列。
+                "columns": list(rows[0]) if rows else [],
+                # 将 Decimal、日期等转成可传输的值，再还原为列表和字典。
+                "rows": json.loads(
+                    json.dumps(rows, ensure_ascii=False, default=_json_value)
+                ),
+                "truncated": False,  # 语义结果受 Top K 限制，不使用 SQL 截断标记。
+            }
+            # 在 try 内提前序列化完成事件，失败时不发送成功摘要。
+            done_event = _sse("done", {"result": result_payload})
+        except ValueError as exc:
+            # 问题或索引检查未通过，发送错误后结束，不进入成功输出。
+            yield _sse("error", {"message": str(exc)})
+            return
+        except Exception:
+            # 其他异常返回统一提示，避免向页面暴露内部异常细节。
+            yield _sse("error", {"message": "语义检索失败，请检查后端的日志和索引设置"})
+            return
+        # 异常分支均已 return；能执行到这里说明检索与结果构造成功。
+        # 摘要只说明候选数量，是否相关仍需查看原文。
+        yield _sse(
+            "token",
+            {
+                "content": f"找到{len(rows)}条相似的语义结果（最多展示 {semantic_service.TOP_K} 条，请结合原文判断）"
+            },
+        )
+        # done 携带表格结果，并触发前端结束加载和计时。
+        yield done_event
+        return  # 结束本轮，防止同一问题继续进入 SQL 生成。
+    # 语义分支已在前面返回，执行到这里说明选择的是 SQL 查询。
+    yield _sse("status", {"message": "准备生成查询语句..."})
+
+    try:
+        # 保存起始时刻，后面用时间差记录本段处理耗时。
+        started = perf_counter()
+        # 模型只生成待校验 SQL；返回 UNSUPPORTED 时由服务转为 ValueError。
+        sql = nl2sql_service.generate_sql(question)
+        logger.info("大模型生成SQL耗时：%.2f 秒", perf_counter() - started)
+        # 记录模型原始输出，便于与后面实际执行的安全 SQL 对照。
+        logger.info("原始的SQL：%s", sql)
+    except ValueError as exc:
+        # 模型拒绝查询或配置检查未通过，展示原因后结束。
+        yield _sse("error", {"message": str(exc)})
+        return
+    except APIError:
+        # SDK 调用失败与查询条件错误分开提示，便于检查服务和 API 配置。
+        yield _sse(
+            "error", {"message": "大模型调用失败，请检查服务地址、模型的状态和API余额"}
+        )
+        return
+    except Exception:
+        # 其他异常返回统一提示，避免向页面暴露内部异常细节。
+        yield _sse("error", {"message": "生成SQL失败，请稍后重试"})
+        return
+    # 生成成功不代表可以直接执行，下一步仍需校验并限制查询范围。
+    yield _sse("status", {"message": "SQL生成成功，正在做结构校验"})
+    try:
+        # 没有只读查询引擎时拒绝执行，避免使用未配置的数据库会话。
+        if query_engine is None:
+            raise ValueError("请配置只读查询数据库连接")
+        # 独立管理只读查询会话；离开 with 后释放会话资源。
+        with QuerySessionLocal() as db:
+            started = perf_counter()
+            # 校验 SQL、补充行数与超时限制后执行，返回查询结果和截断标记。
+            safe_sql, rows, truncated = nl2sql_service.execute_select(db, sql)
+            logger.info("SQL校验和执行查询耗时：%.2f 秒", perf_counter() - started)
+        # 统一结果结构，让两条查询路径复用同一个表格组件。
+        result_payload = {
+            # 展示实际执行的 SQL，而不是模型尚未校验的原始输出。
+            "sql": safe_sql,
+            # 用首行字典的键确定列顺序；没有数据时返回空列。
+            "columns": list(rows[0]) if rows else [],
+            # 将 Decimal、日期等转成可传输的值，再还原为列表和字典。
+            "rows": json.loads(
+                json.dumps(rows, ensure_ascii=False, default=_json_value)
+            ),
+            "truncated": truncated,
+        }
+        # 在 try 内提前序列化完成事件，失败时不发送成功摘要。
+        done_event = _sse("done", {"result": result_payload})
+    except ValueError as exc:
+        # SQL 校验或业务条件检查失败，报错后结束，不回退到语义检索。
+        yield _sse("error", {"message": str(exc)})
+        return
+    except Exception as exc:
+        # 其他异常返回统一提示，避免向页面暴露内部异常细节。
+        import traceback
+
+        # 在后端输出完整异常，页面只展示统一错误提示。
+        traceback.print_exception(exc)
+        yield _sse("error", {"message": "执行查询操作异常，请稍后重试"})
+        return
+    # 只有查询和结果序列化均成功，才发送下面的成功摘要。
+    yield _sse("status", {"message": "查询成功，正在整理结果"})
+    # len(rows) 是返回行数；聚合查询的业务总量应读取表格中的统计字段。
+    summary = f"查询完成，共查询到 {len(rows)}行；统计值请查看表格"
+    # 取满行数上限可能仍有更多数据，提示截断但不把它说成确定事实。
+    if truncated:
+        summary += "已达到查询行数的上限，可能还有更多记录"
+    # token.content 使用字符串，由前端追加到回答区。
+    yield _sse("token", {"content": summary})
+    # done 携带表格结果，并触发前端结束加载和计时。
+    yield done_event
